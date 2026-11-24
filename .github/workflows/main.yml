@@ -12,4 +12,8 @@ jobs:
         with:
           tinytex: true
       - run: quarto render example.ipynb --execute --to pdf
+      - uses: actions/upload-artifact@v7
+        with:
+          path: example.pdf
+          archive: false
       
