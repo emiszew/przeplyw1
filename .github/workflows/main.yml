@@ -4,7 +4,8 @@ jobs:
   main: 
     runs-on: ubuntu-latest
     steps:
-      - run: pip install nbformat ipykernel
+      - name: install jupyter
+        run: pip install nbformat ipykernel
       - run: python -c "print('hello')"
       - uses: actions/checkout@v7
       - uses: quarto-dev/quarto-actions/setup@v2
