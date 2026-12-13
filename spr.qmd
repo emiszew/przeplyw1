@@ -3,10 +3,12 @@ title: "Interferencja i dyfrakcja fal na dwóch szczelinach w płytkiej wodzie"
 author: "Emilia Szewczyk"
 lang: pl
 format:
-  html:
+  pdf:
     toc: true
-    code-fold: true
-    embed-resources: true
+    geometry:
+      - margin=2cm
+execute:
+  echo: false
 ---
 
 ## 1. Wstęp
