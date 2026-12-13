@@ -1,0 +1,270 @@
+---
+title: "Interferencja i dyfrakcja fal na dwóch szczelinach w płytkiej wodzie"
+author: "Emilia Szewczyk"
+lang: pl
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+---
+
+## 1. Wstęp
+
+Symulacja wykorzystuje dwuwymiarowe równania płytkiej wody rozwiązywane schematem PyMPDATA. Zbadano rozchodzenie się sinusoidalnej fali płaskiej przechodzącej przez dwie szczeliny. Przeanalizowano wpływ szerokości szczelin oraz odległości między nimi na obraz interferencji i dyfrakcji.
+
+```{python}
+import os
+os.environ['NUMBA_THREADING_LAYER']='workqueue'
+
+import numpy as np
+from matplotlib import pyplot
+from PyMPDATA import ScalarField, Solver, Stepper, VectorField, Options, boundary_conditions
+
+class ShallowWaterEquationsIntegrator:
+    def __init__(self, *, h0:np.ndarray, przeszkoda: np.ndarray=None, options=None):
+        options=options or Options(nonoscillatory=True, infinite_gauge=True)
+        self.przeszkoda=przeszkoda
+
+        X, Y, grid=0, 1, h0.shape
+        stepper=Stepper(options=options, grid=grid)
+        boundary_cond=[boundary_conditions.Constant(value=0)]*len(grid)
+        advectees={
+            "h": ScalarField(h0, options.n_halo, boundary_cond),
+            "uh": ScalarField(np.zeros(grid), options.n_halo, boundary_cond),
+            "vh": ScalarField(np.zeros(grid), options.n_halo, boundary_cond),
+        }
+        self.advector=VectorField((
+                np.zeros((grid[X]+1, grid[Y])),
+                np.zeros((grid[X], grid[Y]+1))
+            ), options.n_halo, boundary_cond
+        )
+        self.solvers={k: Solver(stepper, v, self.advector) for k, v in advectees.items()}
+
+    def __getitem__(self, key):
+        return self.solvers[key].advectee.get()
+
+    def _apply_half_rhs(self, *, key, dt, axis, grid_step):
+        self[key][:]-=dt/2*self['h']*np.gradient(self['h'], grid_step[axis], axis=axis)
+        if self.przeszkoda is not None:
+            self[key][self.przeszkoda]=0
+
+    def _update_courant_numbers(self, *, axis, key, mask, dt, grid_step):
+        velocity=np.where(mask, np.nan, 0)
+        momentum=self[key]
+        np.divide(momentum, self['h'], where=mask, out=velocity)
+
+        all=slice(None, None)
+        all_but_last=slice(None, -1)
+        all_but_first_and_last=slice(1, -1)
+
+        velocity_at_cell_boundaries=velocity[(
+            (all_but_last, all),
+            (all, all_but_last),
+        )[axis]]+np.diff(velocity, axis=axis)/2
+
+        dh_dx=np.gradient(self['h'], grid_step[axis], axis=axis)
+        dh_dx_sred=dh_dx[(
+            (all_but_last, all),
+            (all, all_but_last),
+        )[axis]]+np.diff(dh_dx, axis=axis)/2
+        dh_dx_lok=np.diff(self['h'], axis=axis)/grid_step[axis]
+        velocity_at_cell_boundaries-=0.5*dt*(dh_dx_lok-dh_dx_sred)
+
+        courant_number=self.advector.get_component(axis)[(
+            (all_but_first_and_last, all),
+            (all, all_but_first_and_last)
+        )[axis]]
+        courant_number[:]=velocity_at_cell_boundaries*dt/grid_step[axis]
+
+        if self.przeszkoda is not None:
+            przeplyw=self.advector.get_component(axis)
+            if axis==0:
+              przeplyw[1:,:][self.przeszkoda]=0
+              przeplyw[:-1,:][self.przeszkoda]=0
+            else:
+              przeplyw[:,1:][self.przeszkoda]=0
+              przeplyw[:,:-1][self.przeszkoda]=0
+
+        assert np.amax(np.abs(courant_number))<=1
+
+    def __call__(self, *, nt, grid_step, dt, outfreq, amp=0, czestosc=0, eps=1e-7):
+        output={k: [] for k in self.solvers.keys()}
+        for it in range(nt+1):
+            if it!=0:
+                if amp>0:
+                    odchylenie_h=amp*np.sin(czestosc*it*dt)
+                    self['h'][0,:]=1+odchylenie_h
+                    self['uh'][0,:]=(1+odchylenie_h)*odchylenie_h
+                    self['vh'][0,:]=0
+
+                mask=self['h']>eps
+                for axis, key in enumerate(("uh", "vh")):
+                    self._update_courant_numbers(axis=axis, key=key, mask=mask, dt=dt, grid_step=grid_step)
+                self.solvers["h"].advance(n_steps=1)
+                for axis, key in enumerate(("uh", "vh")):
+                    self._apply_half_rhs(key=key, axis=axis, dt=dt, grid_step=grid_step)
+                    self.solvers[key].advance(n_steps=1)
+                    self._apply_half_rhs(key=key, axis=axis, dt=dt, grid_step=grid_step)
+            if it%outfreq==0:
+                for key in self.solvers.keys():
+                    output[key].append(self[key].copy())
+        return output
+```
+
+## 2. Wyniki dla różnych szerokości i oddaleń szczelin
+
+Zbadano cztery kombinacje szerokości szczelin $a \in \{0.5\text{ m},\ 1.5\text{ m}\}$ oraz odległości między ich środkami $d \in \{3.0\text{ m},\ 6.0\text{ m}\}$. Krzywą teoretyczną zapisano jako iloczyn czynników interferencyjnego i dyfrakcyjnego:
+
+$$H_{\text{teor}}(y) \propto A_{\text{int}}(y) \cdot D(\theta)$$
+
+**1. Interferencja dwóch fal kolistych:**
+
+$$A_{\text{int}}(y) = \sqrt{\frac{1}{r_1} + \frac{1}{r_2} + \frac{2\cos\!\big(k(r_1-r_2)\big)}{\sqrt{r_1 r_2}}}$$
+
+Energia fali kolistej rozchodzącej się ze szczeliny rozkłada się na coraz większym obwodzie okręgu $2\pi r$, więc natężenie maleje jak $\frac{1}{r}$, a amplituda pojedynczej fali jak $\frac{1}{\sqrt{r}}$. Po podstawieniu $A_1 \propto \frac{1}{\sqrt{r_1}}$ i $A_2 \propto \frac{1}{\sqrt{r_2}}$ do wzoru na superpozycję dwóch drgań $\sqrt{A_1^2 + A_2^2 + 2A_1 A_2 \cos\Delta\phi}$ otrzymuje się powyższą postać.
+
+**2. Dyfrakcja na pojedynczej szczelinie o szerokości $a$:**
+
+$$D(\theta) = \left|\frac{\sin\!\left(\frac{\pi a \sin\theta}{\lambda}\right)}{\frac{\pi a \sin\theta}{\lambda}}\right|$$
+
+Czynnik ten tworzy obwiednię dyfrakcyjną, która ogranicza wysokość prążków bocznych wraz ze wzrostem kąta $\theta$. Krzywą teoretyczną przeskalowano tak, aby maksimum centralne pokrywało się z wynikiem symulacji.
+
+```{python}
+dx=0.25
+lam=3
+k=2*np.pi/lam
+
+szerokosci=[2, 6]
+oddalenia=[12, 24]
+srodek=50
+ekran_x=48
+ekran_x_m=ekran_x*dx
+
+for szer in szerokosci:
+    for odl in oddalenia:
+        h0=np.ones((60, 100))
+        przeszkoda=np.zeros_like(h0, dtype=bool)
+        przeszkoda[18:20, :]=True
+
+        y1=srodek-odl//2
+        y2=srodek+odl//2
+        przeszkoda[18:20, y1-szer//2:y1+szer//2]=False
+        przeszkoda[18:20, y2-szer//2:y2+szer//2]=False
+
+        output=ShallowWaterEquationsIntegrator(h0=h0, przeszkoda=przeszkoda)(
+            nt=350, dt=0.05, outfreq=1, grid_step=(dx, dx),
+            amp=0.05, czestosc=k
+        )
+
+        klatki_h=np.array(output['h'][len(output['h'])//2:])
+        H_fali=np.max(klatki_h, axis=0)-np.min(klatki_h, axis=0)
+
+        profil_H=H_fali[ekran_x, :]
+        y_m=np.linspace(0, 100*dx, 100)
+        maks_centralne=np.max(profil_H[srodek-4:srodek+4])
+        min_wygaszania=np.min(profil_H[15:-15])
+
+        L=ekran_x_m-20*dx
+        a=szer*dx
+        y_sr=srodek*dx
+        r1=np.sqrt(L**2+(y_m-y1*dx)**2)
+        r2=np.sqrt(L**2+(y_m-y2*dx)**2)
+        sin_theta=(y_m-y_sr)/np.sqrt(L**2+(y_m-y_sr)**2)
+
+        teoria=np.sqrt(1/r1+1/r2+2*np.cos(k*(r1-r2))/np.sqrt(r1*r2))*np.abs(np.sinc(a*sin_theta/lam))
+        teoria=teoria*maks_centralne/np.max(teoria)
+
+        print(f"szer={a} m, odl={odl*dx} m")
+        print(f"max={maks_centralne:.4f} m, min={min_wygaszania:.4f} m")
+
+        fig, (ax1, ax2)=pyplot.subplots(1, 2, figsize=(11, 4))
+        mapa=H_fali.copy()
+        mapa[przeszkoda]=np.nan
+        im=ax1.imshow(mapa.T, origin='lower', extent=[0, 15, 0, 25])
+        ax1.axvline(ekran_x_m, color='red', linestyle='--', label='ekran')
+        ax1.set_title(f"H (szer={a} m, odl={odl*dx} m)")
+        ax1.set_xlabel("x [m]")
+        ax1.set_ylabel("y [m]")
+        ax1.legend()
+        pyplot.colorbar(im, ax=ax1, label="H [m]")
+
+        ax2.plot(y_m, profil_H, label='symulacja')
+        ax2.plot(y_m, teoria, 'r--', label='teoria')
+        ax2.set_title(f"profil H (x={ekran_x_m} m)")
+        ax2.set_xlabel("y [m]")
+        ax2.set_ylabel("H [m]")
+        ax2.legend()
+        ax2.grid(True)
+
+        pyplot.tight_layout()
+        pyplot.show()
+```
+
+## 3. Badanie zbieżności siatki
+
+Dla przypadku $a = 0.5\text{ m}$ i $d = 3.0\text{ m}$ porównano profile wysokości fali dla trzech rozdzielczości siatki ($\Delta x \in \{0.5,\ 0.25,\ 0.125\}\text{ m}$) przy zachowaniu stałego stosunku $\Delta t / \Delta x$.
+
+```{python}
+dx_baz=0.25
+szer=2
+odl=12
+srodek=50
+y1=srodek-odl//2
+y2=srodek+odl//2
+
+pyplot.figure(figsize=(8, 4))
+
+for z in [0.5, 1, 2]:
+    dx=dx_baz/z
+    dt=0.05/z
+    nt=int(350*z)
+    nx, ny=int(60*z), int(100*z)
+
+    h0=np.ones((nx, ny))
+    przeszkoda=np.zeros_like(h0, dtype=bool)
+    przeszkoda[int(18*z):int(20*z), :]=True
+    przeszkoda[int(18*z):int(20*z), int((y1-szer//2)*z):int((y1+szer//2)*z)]=False
+    przeszkoda[int(18*z):int(20*z), int((y2-szer//2)*z):int((y2+szer//2)*z)]=False
+
+    output=ShallowWaterEquationsIntegrator(h0=h0, przeszkoda=przeszkoda)(
+        nt=nt, dt=dt, outfreq=1, grid_step=(dx, dx),
+        amp=0.05, czestosc=k
+    )
+
+    klatki_h=np.array(output['h'][len(output['h'])//2:])
+    H_fali=np.max(klatki_h, axis=0)-np.min(klatki_h, axis=0)
+
+    profil_H=H_fali[int(ekran_x_m/dx), :]
+    y_m=np.linspace(0, 25, ny)
+    sr=ny//2
+    maks_c=np.max(profil_H[sr-int(4*z):sr+int(4*z)])
+    print(f"dx={dx} m, max={maks_c:.4f} m")
+    pyplot.plot(y_m, profil_H, label=f"dx={dx} m")
+
+L=ekran_x_m-20*dx_baz
+a=szer*dx_baz
+y_sr=srodek*dx_baz
+y_t=np.linspace(0, 25, 200)
+r1=np.sqrt(L**2+(y_t-y1*dx_baz)**2)
+r2=np.sqrt(L**2+(y_t-y2*dx_baz)**2)
+sin_theta=(y_t-y_sr)/np.sqrt(L**2+(y_t-y_sr)**2)
+
+teoria=np.sqrt(1/r1+1/r2+2*np.cos(k*(r1-r2))/np.sqrt(r1*r2))*np.abs(np.sinc(a*sin_theta/lam))
+teoria=teoria*maks_c/np.max(teoria)
+
+pyplot.plot(y_t, teoria, 'k--', label='teoria')
+pyplot.title(f"zbieżność siatki (szer={a} m, odl={odl*dx_baz} m)")
+pyplot.xlabel("y [m]")
+pyplot.ylabel("H [m]")
+pyplot.legend()
+pyplot.grid(True)
+pyplot.show()
+```
+
+## 4. Wnioski
+
+Zwiększenie oddalenia szczelin z $3.0\text{ m}$ do $6.0\text{ m}$ zagęszcza prążki interferencyjne na ekranie. 
+Poszerzenie szczelin z $0.5\text{ m}$ do $1.5\text{ m}$ ponad dwukrotnie zwiększa wysokość fali docierającej do ekranu. Ponadto, dla szerszych szczelin zgodność wysokości maksimów z teorią jest większa.
+W środkowej części ekranu położenia maksimów i minimów z symulacji pokrywają się z modelem analitycznym. Rozbieżności na brzegach zbiornika wynikają z obecności ścian bocznych oraz dyfuzji numerycznej.
+Na najrzadszej siatce fala ulega tłumieniu numerycznemu i obraz interferencji jest prawie niewidoczny. Zagęszczenie siatki zmniejsza tłumienie i przybliża kształt prążka centralnego do krzywej teoretycznej. Przyrost amplitudy między kolejnymi krokami maleje, co potwierdza zbieżność obliczeń.
